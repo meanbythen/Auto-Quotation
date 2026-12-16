@@ -23,6 +23,7 @@ from typing import Optional
 
 from bot.config import LOOP_POLL_INTERVAL
 from bot.core.records import Recorder, RunRecord
+from bot.diagnostics import capture_failure
 from bot.envs import EnvSpec, build_environment
 from bot.flows import run_claim_flow, snapshot
 from bot.logging_system import log_error, log_run, setup
@@ -329,18 +330,21 @@ async def _loop_body(env, spec: EnvSpec, *,
                 all_results.append(result)
                 result.status = "skipped"
                 skipped_count += 1
-                skipped_list.append((claim, "STEP 4", "直供价有值"))
+                # claim_flow 返回 skip_direct_supply = 取消直供价流程失败（异常或未能清空）
+                skip_reason = (result.messages[-1] if result.messages
+                               else "取消直供价失败 → 跳过该报案")
+                skipped_list.append((claim, "取消直供价", skip_reason))
                 write_ledger(claim, result.vehicle, result.parts,
-                             status="skipped", note="直供价有值 → 跳过该报案",
-                             skip_step="STEP 4")
+                             status="skipped", note=skip_reason,
+                             skip_step="取消直供价")
                 finalize_record(rec, status="skipped", route=route,
                                 data=snapshot(ctx, result, route))
-                record_skip(claim, "STEP 4", "直供价有值，跳过")
-                print(f"\n  ⏭ #{processed_count} {claim} 直供价有值 → 跳过，继续下一个")
-                log_run(f"#{processed_count} {claim} 直供价有值 → 跳过")
+                record_skip(claim, "取消直供价", skip_reason)
+                print(f"\n  ⏭ #{processed_count} {claim} {skip_reason}")
+                log_run(f"#{processed_count} {claim} {skip_reason}")
                 if logger:
                     try:
-                        logger(f"⏭ #{processed_count} {claim} 直供价有值 → 跳过")
+                        logger(f"⏭ #{processed_count} {claim} {skip_reason}")
                     except Exception:
                         pass
                 await asyncio.sleep(2)
@@ -404,7 +408,11 @@ async def _loop_body(env, spec: EnvSpec, *,
             print(f"      原因: {reason}")
             traceback.print_exc()
             log_error(f"处理 {claim} 失败，已跳过（卡在 {step}）", exc)
-            record_skip(claim, step, reason)
+            fail_dir = await capture_failure(env, claim, step, reason, exc)
+            record_skip(claim, step, reason, detail={
+                "exc_type": type(exc).__name__,
+                "fail_dir": fail_dir.name if fail_dir else "",
+            })
 
             result.status = "skipped"
             result.messages.append(f"卡在 {step}: {reason}")
@@ -480,6 +488,13 @@ async def _loop_body(env, spec: EnvSpec, *,
     print(f"  跳过详情（最近 {min(len(skipped_list), 20)} 条）:")
     for sclaim, sstep, sreason in skipped_list[-20:]:
         print(f"    - {sclaim}  卡在 {sstep}: {sreason[:80]}")
+    if skipped_list:
+        try:
+            from bot.diagnostics import failure_root
+            print(f"  失败现场（截图/DOM/日志尾部）→ {failure_root()}")
+            print("  跳过明细 → data\\skipped\\跳过案件.jsonl")
+        except Exception:
+            pass
     print(f"{'='*70}")
     log_run(f"挂机结束 | 处理 {processed_count} | 成功 {processed_count - skipped_count} | 跳过 {skipped_count}")
     return all_results

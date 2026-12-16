@@ -58,8 +58,15 @@ STEP_NAMES = {
 }
 
 
+_WORKFLOW_KWARG_WARNED: set[str] = set()
+
+
 def _workflow_step_kwargs(action: str) -> dict:
-    """读取流程编辑器 main_flow.json 里该节点配置的 kwargs（读不到就返回空）"""
+    """读取流程编辑器 main_flow.json 里该节点配置的 kwargs（读不到就返回空）
+
+    打包后的 exe 通常不带 data/workflows/main_flow.json（流程编辑器只在开发环境用），
+    这里每个 action 只提示一次，避免每个案件都刷一条“读取流程参数失败”。
+    """
     try:
         from bot.workflow import Workflow
         wf = Workflow.load("main_flow")
@@ -67,7 +74,10 @@ def _workflow_step_kwargs(action: str) -> dict:
             if node.type == "call_step" and node.action == action:
                 return dict(node.kwargs or {})
     except Exception as exc:
-        log_run(f"读取流程参数失败（{action}）: {exc}")
+        if action not in _WORKFLOW_KWARG_WARNED:
+            _WORKFLOW_KWARG_WARNED.add(action)
+            log_run(f"读取流程参数失败（{action}，已忽略，后续不再重复提示）: "
+                    f"{type(exc).__name__}: {exc}")
     return {}
 
 

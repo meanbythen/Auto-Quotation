@@ -21,14 +21,22 @@ def skip_log_path() -> Path:
     return d / "跳过案件.jsonl"
 
 
-def record_skip(claim_no: str, step: str, reason: str) -> None:
-    """追加一行 JSONL，供后续补流程分支时逐个复盘"""
+def record_skip(claim_no: str, step: str, reason: str,
+                detail: dict | None = None) -> None:
+    """追加一行 JSONL，供后续补流程分支时逐个复盘
+
+    detail 里可带现场指针（如取证目录、异常类型、URL），旧读取逻辑不受影响。
+    """
     item = {
         "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "claim_no": claim_no,
         "step": step or "未知步骤",
         "reason": reason,
     }
+    if detail:
+        for k, v in detail.items():
+            if v not in (None, ""):
+                item[k] = v
     try:
         with open(skip_log_path(), "a", encoding="utf-8") as f:
             f.write(json.dumps(item, ensure_ascii=False) + "\n")

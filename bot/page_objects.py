@@ -22,7 +22,7 @@ from bot.config import (
     TRANSFER_SUBMIT_PATH_BRANCH, TRANSFER_GROUP_CODE_BRANCH,
     TRANSFER_GROUP_OPTION_BRANCH, TRANSFER_GROUP_OPTION_KEY_BRANCH,
 )
-from bot.logging_system import log_audit
+from bot.logging_system import log_audit, log_run
 from bot.models import PartItem, VehicleInfo
 
 
@@ -3986,7 +3986,7 @@ async def step_loss_extract_data(page: Page, context: dict, **kwargs) -> tuple:
         has_direct_supply = bool(ds_vals)
         if has_ds_col:
             print(f"  [i] 「直供价」列(同行): "
-                  + (f"有数值 {ds_vals[:5]} → 本单跳过"
+                  + (f"有数值 {ds_vals[:5]} → 进入『取消直供价』流程"
                      if ds_vals else "整列为空 → 本单正常比价"))
         else:
             print("  [i] 零件表无「直供价」列 → 本单正常比价")
@@ -6551,6 +6551,24 @@ async def _dump_submit_path_failure(page: Page, dialog, target: str, candidates)
         pass
 
 
+async def _quote_visible_path_options(page: Page) -> list[str]:
+    """读取当前可见下拉里的选项文本（失败时写进异常/取证，便于定位真实可选路径）"""
+    out: list[str] = []
+    try:
+        items = page.locator(
+            ".el-select-dropdown:visible .el-select-dropdown__item")
+        for i in range(min(await items.count(), 40)):
+            try:
+                text = (await items.nth(i).inner_text() or "").strip()
+            except Exception:
+                continue
+            if text and text not in out:
+                out.append(text)
+    except Exception:
+        return out
+    return out
+
+
 async def _quote_pick_submit_path(page: Page, dialog, target: str) -> bool:
     """『报价任务提交』对话框 → 提交路径选择下拉 → 选 target（如 九级报价）
 
@@ -7190,6 +7208,12 @@ async def step_quote_finalize(page: Page, context: dict, **kwargs) -> None:
             # 先标记，确保本处理轮次内失败也不会在兜底里再次提交上级
             context["high_amount_transferred"] = True
             await step_quote_submit_superior(page, context, **_transfer_kwargs(kwargs))
+
+            # 已在九级报价环节（本单提过上级）→ 不再提交，直接平级移交 + 报价完成
+            if context.pop("already_superior", False):
+                print("  [i] 已在九级报价环节 → 直接平级移交回本人后报价完成")
+                context["transfer_back_needed"] = True
+                return
 
             # 分中心例外：单件换件 >5 万，已继续提交上级到分中心报价 → 本环节结束
             if context.get("branch_center_done"):
@@ -7944,15 +7968,51 @@ async def step_quote_submit_superior(page: Page, context: dict, **kwargs) -> dic
             f"{SELECTORS_PORTAL['quote_task_dialog']}）"
         )
 
+    # 4.0 已在『九级报价』环节 → 本单已经提过上级，不再重复提交
+    #     判据：弹窗『当前任务环节』含九级报价（生产 2026-12-14 RDAA2026120000N0298897）。
+    #     这类案件平台只给『分中心报价』一个提交路径，硬要求『九级报价』必然失败；
+    #     正确动作是关掉弹窗、收回本人工号后走『报价完成』，因此直接返回，由上层
+    #     step_quote_finalize 走平级移交分支。
+    stage = ""
+    try:
+        stage = (await quote_task_stage(page) or "").strip()
+    except Exception:
+        stage = ""
+    if stage and "九级报价" in stage and submit_path != TRANSFER_SUBMIT_PATH_BRANCH:
+        print(f"  [i] 弹窗『当前任务环节』={stage} → 本单已提过上级，不再重复提交")
+        print("  [i] → 关闭提交弹窗，改为『平级移交回本人 → 报价完成』")
+        log_audit(f"当前任务环节={stage} → 跳过重复提交上级，改走平级移交")
+        context["already_superior"] = True
+        try:
+            await page.keyboard.press("Escape")
+        except Exception:
+            pass
+        for sel in ("button:has-text('取消')", ".el-dialog__headerbtn",
+                    "button:has-text('关 闭')", "button:has-text('关闭')"):
+            try:
+                btn = dialog.locator(sel).first
+                if await btn.count() > 0 and await btn.is_visible():
+                    await btn.click(timeout=2500)
+                    break
+            except Exception:
+                continue
+        return {
+            "transfer_submit_path": "",
+            "transfer_group_option": "",
+            "already_superior": True,
+        }
+
     # 4.1 提交路径选择 → submit_path（九级报价 / 分中心报价 等）
     #    生产要点：下拉列表很长，『九级报价』在最底部；必须滚到底按完全相等文本点中，
     #    否则会停在系统默认『二级报价』，组别代码/人员代码也不会自动带出。
     #    提交上级必须选对路径 → 选不中就中断（不能带着错误路径提交）。
     path_ok = await _quote_pick_submit_path(page, dialog, submit_path)
     if not path_ok:
+        avail = await _quote_visible_path_options(page)
         raise RuntimeError(
             f"『报价任务提交』弹窗里未能选中提交路径『{submit_path}』"
-            "（下拉是长列表，需滚到底精确点击）→ 中断，避免用错误路径提交上级"
+            f"（弹窗可选：{avail or '未读到'}）"
+            "→ 中断，避免用错误路径提交上级"
         )
 
     # 4.2 人员代码先行判定（关键分流）：
@@ -8300,10 +8360,41 @@ async def _open_transfer_by_menu(page: Page):
     return None
 
 
+async def _transfer_tab_reset(page: Page) -> bool:
+    """复用『平级移交』标签页前先复位，避免沿用上一单的残留状态
+
+    生产实测（2026-12-11 / 2026-12-14，8 次跳过）：上一单移交完成后页面留着
+    『系统提示 / 关闭当前窗口』弹层，复用该 tab 时点报案号输入框被浮层挡住 →
+    Playwright 默认 30s 超时（日志只有一句「Timeout 30000ms exceeded」，看不出卡点）。
+    这里用 reload 复位（不点『确定』，避免误触发上一次的提交），再等表单就绪。
+    """
+    try:
+        await page.bring_to_front()
+    except Exception:
+        pass
+    try:
+        await page.keyboard.press("Escape")
+    except Exception:
+        pass
+    try:
+        url = page.url
+        if not url or url == "about:blank":
+            return False
+        await page.reload(wait_until="domcontentloaded", timeout=20000)
+    except Exception as exc:
+        print(f"  [!] 平级移交标签页复位失败：{type(exc).__name__}")
+        return False
+    for _ in range(16):
+        if await _transfer_form_on(page):
+            return True
+        await asyncio.sleep(0.5)
+    return False
+
+
 async def _open_transfer_page(page: Page, portal_url: str = "") -> Page:
     """打开『平级移交』页：一律在新标签页打开，『理赔作业门户』标签保持不动
 
-    顺序：复用已打开的平级移交 tab → 新标签页直连已知地址
+    顺序：复用已打开的平级移交 tab（先复位）→ 新标签页直连已知地址
           → 门户菜单 data-url（折叠也能读到）新标签页直连 → 左侧菜单点击（自身新开 tab）
     """
     import bot.config as _cfg
@@ -8321,8 +8412,15 @@ async def _open_transfer_page(page: Page, portal_url: str = "") -> Page:
                 continue
             if "tasktransfer" in (p.url or "").lower() and await _transfer_form_on(p):
                 await p.bring_to_front()
-                print("  [✓] 复用已打开的『平级移交』标签页")
-                return p
+                if await _transfer_tab_reset(p):
+                    print("  [✓] 复用已打开的『平级移交』标签页（已复位）")
+                    log_audit("平级移交：复用已打开标签页并复位")
+                    return p
+                print("  [!] 平级移交标签页复位失败 → 改开新标签页")
+                try:
+                    await p.close()
+                except Exception:
+                    pass
     except Exception:
         pass
 
@@ -8622,15 +8720,43 @@ async def _transfer_tag_present(target_input, code: str, name: str) -> bool:
     return False
 
 
-async def _transfer_suggestion_visible(page: Page) -> bool:
-    """目标人员候选下拉是否仍显示（Element UI 选中候选后会立即收起）"""
+async def _transfer_suggestion_visible(page: Page, timeout: float = 0.0) -> bool:
+    """目标人员候选下拉是否仍显示（Element UI 选中候选后会立即收起）
+
+    timeout > 0 时轮询等待下拉出现（远程搜索有网络延迟）。
+    """
+    deadline = time.monotonic() + max(0.0, timeout)
+    while True:
+        try:
+            n = await page.locator(
+                ".el-autocomplete-suggestion:visible, .el-select-dropdown:visible, "
+                ".el-autocomplete-suggestion__wrap:visible").count()
+            if n > 0:
+                return True
+        except Exception:
+            pass
+        if time.monotonic() >= deadline:
+            return False
+        await asyncio.sleep(0.3)
+
+
+async def _transfer_visible_options(page: Page) -> list[str]:
+    """读取当前可见候选/下拉项文本，用于诊断『候选没出现 / 出现但没匹配』"""
+    out: list[str] = []
     try:
-        n = await page.locator(
-            ".el-autocomplete-suggestion:visible, .el-select-dropdown:visible, "
-            ".el-autocomplete-suggestion__wrap:visible").count()
-        return n > 0
+        opts = page.locator(
+            ".el-autocomplete-suggestion:visible li, .el-select-dropdown:visible "
+            ".el-select-dropdown__item")
+        for i in range(min(await opts.count(), 12)):
+            try:
+                txt = (await opts.nth(i).inner_text(timeout=500) or "").strip()
+            except Exception:
+                continue
+            if txt and txt not in out:
+                out.append(txt)
     except Exception:
-        return False
+        return out
+    return out
 
 
 async def _transfer_selection_confirmed(page: Page, target_input, target: str,
@@ -8762,11 +8888,22 @@ async def _transfer_fill_target(page: Page, target_input, target: str) -> None:
                 "『目标人员』框，可能定位到了只读框，或移交方式未正确选中）"
                 " → 中断，避免空目标提交")
         await _transfer_clear_input(target_input)
+        # 生产实测（2026-12-15）：只敲字不先点一下，远程搜索候选有时不出现，
+        # 日志里也就只有「输入工号…等待候选」然后判定未选中。这里先点开再输入。
+        try:
+            await target_input.click(timeout=2500)
+            await asyncio.sleep(0.3)
+        except Exception:
+            pass
         try:
             await target_input.type(code, delay=60)
         except Exception as exc:
             raise RuntimeError(f"目标人员无法输入工号『{code}』: {exc}") from exc
         print(f"  [i] 目标人员 输入工号『{code}』（第 {attempt} 次），等待候选...")
+        if not await _transfer_suggestion_visible(page, timeout=4.0):
+            seen_now = await _transfer_visible_options(page)
+            print(f"  [!] 目标人员候选下拉未出现（可见项：{seen_now[:6] or '无'}）")
+            log_audit(f"平级移交：候选下拉未出现，可见项 {seen_now[:6]}")
         picked = await _transfer_pick_target(page, target, timeout=8.0)
         if not picked:
             continue
@@ -8822,7 +8959,19 @@ async def step_task_transfer_back(page: Page, context: dict, **kwargs) -> None:
             "任务中心-平级移交页未找到报案号输入框（选择器待真机确认："
             f"{SELECTORS_PORTAL['task_transfer_claim_input']}）"
         )
-    await safe_fill(claim_input, claim_no, f"平级移交报案号 → {claim_no}")
+    # 输入报案号：给点击/填值都设明确上限。默认 30s 会让一次遮挡拖满半分钟，
+    # 日志里只剩一句「Timeout 30000ms exceeded」，看不出卡在报案号输入。
+    try:
+        await claim_input.wait_for(state="visible", timeout=6000)
+        await claim_input.click(timeout=6000)
+        await claim_input.fill("")
+        await claim_input.fill(claim_no)
+        print(f"  [✓] 输入: 平级移交报案号 → {claim_no}")
+        log_audit(f"输入: 平级移交报案号 = {claim_no}")
+    except Exception as exc:
+        raise RuntimeError(
+            f"平级移交页报案号输入框不可操作（{type(exc).__name__}）："
+            "通常是上一单遗留弹层遮挡或页面未复位 → 中断本单，下轮重试") from exc
     await _pick_transfer_task_type(page, task_type)
     await human_delay()
 
