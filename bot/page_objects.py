@@ -114,10 +114,19 @@ _SCAN_CLICKABLE_JS = """
     if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) continue;
     const r = el.getBoundingClientRect();
     if (r.width < 2 || r.height < 2) continue;
-    let score = 0;
     const tag = el.tagName.toLowerCase();
-    if (tag === 'button' || tag === 'a' || tag === 'input') score += 30;
-    if (st.cursor === 'pointer') score += 12;
+    const role = (el.getAttribute('role') || '').toLowerCase();
+    const natively = (tag === 'button' || tag === 'a' || tag === 'input' || role === 'button');
+    const pointer = (st.cursor === 'pointer') || !!el.getAttribute('onclick');
+    // 生产实测（2026-12-17）：任务列表表头 div「任务提交人」里含「提交」，
+    // 旧逻辑只要「包含」就算候选，结果把表头当提交按钮点掉，页面毫无反应，
+    // 随后误报「按已提交处理」，案件一直留在『已接收』。
+    // → 容器类标签（div/span/li/td/label）必须文字完全相等且可交互。
+    if (!natively && !pointer) continue;
+    if (!natively && !k.some(x => tl === x)) continue;
+    let score = 0;
+    if (natively) score += 30;
+    if (pointer) score += 12;
     if (k.some(x => tl === x)) score += 40;
     if (el.children.length === 0) score += 10;
     if (el.getAttribute('onclick')) score += 6;
@@ -230,13 +239,15 @@ async def find_clickable(page: Page, selectors: Sequence[str], keywords: Sequenc
                 log_audit(f"{label}按文字命中: {info['tag']}「{info['text']}」")
                 return frame, loc
         # ③ Playwright 定位兜底：跨域 iframe / JS 被拦 / 深层嵌套窗口时仍能找到
-        #    门户的底部操作条常在 iframe 里，且文字是「提交(0)」这种，用包含匹配
+        #    门户的底部操作条常在 iframe 里，且文字是「提交(0)」这种，用包含匹配。
+        #    注意：span/div 要求文字完全相等，否则表头「任务提交人」会被当成「提交」
+        #    （生产 2026-12-17 误点 4 次，导致弹窗不出现却报成功）。
         for frame in page.frames:
             for kw in keywords:
                 for sel in (f"button:has-text('{kw}')", f"input[value*='{kw}']",
                             f"a:has-text('{kw}')", f"[role='button']:has-text('{kw}')",
                             f"[class*='btn']:has-text('{kw}')",
-                            f"span:has-text('{kw}')", f"div:has-text('{kw}')"):
+                            f"span:text-is('{kw}')", f"div:text-is('{kw}')"):
                     try:
                         loc = frame.locator(sel).first
                         if await loc.count() == 0 or not await loc.is_visible():
@@ -5845,8 +5856,13 @@ async def step_loss_submit(page: Page, context: dict, **kwargs) -> None:
     if submitted:
         print(f"  [✓] 定损单已提交 → 回到报价处理流程")
     else:
-        print("  ⚠️ 连续 3 次提交定损单失败，请人工确认")
+        # 生产实测（2026-12-17，4 例）：诊断结果对话框已弹出，但里面找不到
+        # 『提交定损单』按钮 → 定损单根本没提交；旧代码只告警继续，最后 STEP 9
+        # 又误报成功，案件滞留『已接收』。这里直接失败，避免带病往下走。
         log_audit("提交定损单连续 3 次失败（已点确定关闭提示）")
+        raise RuntimeError(
+            "提交定损单失败：诊断结果对话框里没找到『提交定损单』按钮（连续 3 次）"
+            "→ 中断本单，避免未提交定损就继续报价")
 
 
 # ============================================================
@@ -5870,106 +5886,255 @@ _QUOTE_SUBMIT_DIALOG_SELS = (
 
 
 # ---------- 保险金额类提示框：报价页点『提交』后弹出（Element UI message box） ----------
-# 生产实测（标题=提示，按钮=取消 / 确定）：
-#   ① 报价总额超过保险金额(【车损险】【14615.6】元)的70%,是否重新报价?          → 点『取消』（不重新报价），继续提交
-#   ② 标的车报价"合计"金额大于车辆保险金额(【车损险】【21580】元)请确定是否提交下一节点! → 点『确定』，继续提交
+# 生产 DOM 实测（2026-12-17，docs/实际运行数据/报价总额超过保险金额70%-取消.txt）：
+#   <div role="dialog" aria-modal="true" aria-label="提示" class="el-message-box__wrapper" style="z-index: 2003;">
+#     <div class="el-message-box">
+#       <div class="el-message-box__title"><span>提示</span></div>
+#       <div class="el-message-box__message"><p>报价总额超过保险金额(【车损险】【147216.81】元)的70%,是否重新报价？</p></div>
+#       <div class="el-message-box__btns">
+#         <button class="el-button el-button--default el-button--small"><span>\n 取消\n </span></button>
+#         <button class="el-button el-button--default el-button--small el-button--primary"><span>\n 确定\n </span></button>
+#       </div>
+#     </div>
+#   </div>
+#   <div class="v-modal" style="z-index: 2002;"></div>
+# 要点：标题只写「提示」、按钮文字带换行/空格、问号是全角「？」、正文带个案金额 →
+#      只能按正文关键字匹配；『取消』的结构特征是 el-button--default 且不带 el-button--primary。
+#   ① 报价总额超过保险金额(…元)的70%,是否重新报价？              → 点『取消』（不重新报价），继续提交
+#   ② 标的车报价"合计"金额大于车辆保险金额(…元)请确定是否提交下一节点! → 点『确定』（继续提交）
 _INSURANCE_BOX_SELECTORS = [
-    ".el-message-box:visible",
     ".el-message-box__wrapper:visible",
+    ".el-message-box:visible",
     ".modal.in:visible", ".modal:visible", ".modal-dialog:visible",
     "[role='dialog']:visible", "[role='alertdialog']:visible",
     ".layui-layer:visible", ".message-box:visible", ".dialog:visible",
 ]
 
+# 轻量探测：轮询等待时先用一次 JS 判断有没有 el-message-box，避免反复跑一串选择器
+_MSG_BOX_PROBE_JS = """
+() => {
+  const nodes = Array.from(document.querySelectorAll('.el-message-box__wrapper, .el-message-box'));
+  for (const n of nodes) {
+    const st = getComputedStyle(n);
+    if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) continue;
+    if (n.getBoundingClientRect().width > 0) return true;
+  }
+  return false;
+}
+"""
 
-async def handle_insurance_amount_dialogs(page: Page, timeout: float = 8.0) -> int:
+
+async def _box_text(box: Locator) -> str:
+    """读消息框正文（优先正文节点，避开标题/按钮文案干扰），压缩掉所有空白"""
+    for sel in (".el-message-box__message p", ".el-message-box__message",
+                ".el-message-box__content", ".modal-body", ".layui-layer-content"):
+        try:
+            m = box.locator(sel).first
+            if await m.count() > 0:
+                t = await m.inner_text() or ""
+                if t.strip():
+                    return "".join(t.split())
+        except Exception:
+            continue
+    try:
+        return "".join((await box.inner_text() or "").split())
+    except Exception:
+        return ""
+
+
+async def _clear_orphan_vmodal(page: Page) -> None:
+    """弹框关掉后若 .v-modal 遮罩还留着（Element UI 偶发），直接隐藏，避免挡住后续点击"""
+    try:
+        n = await page.evaluate("""() => {
+          const wrappers = Array.from(document.querySelectorAll('.el-message-box__wrapper'));
+          const stillOpen = wrappers.some((w) => {
+            const st = getComputedStyle(w);
+            return st.display !== 'none' && st.visibility !== 'hidden';
+          });
+          if (stillOpen) return 0;
+          let n = 0;
+          document.querySelectorAll('.v-modal').forEach((el) => {
+            const st = getComputedStyle(el);
+            if (st.display === 'none' || st.visibility === 'hidden') return;
+            el.style.display = 'none';
+            n += 1;
+          });
+          return n;
+        }""")
+        if n:
+            log_run(f"清理残留 .v-modal 遮罩 {n} 个")
+    except Exception:
+        pass
+
+
+async def _click_box_button(box: Locator, texts: Sequence[str],
+                            prefer_non_primary: bool = False) -> str:
+    """点消息框里的按钮，返回点到的按钮文案（空串 = 没点成）
+
+    策略：① 按钮文字匹配 → ② 结构兜底（『取消』= 非 primary 的 default 按钮）
+         → JS el.click()（绕过 .v-modal / 遮挡层导致的 pointer-events 拦截）
+    点完必须确认弹框消失；关不掉就换策略重试，最多 3 轮。
+    """
+    meta: list[tuple[Locator, str, str]] = []
+    try:
+        btns = box.locator("button")
+        n = min(await btns.count(), 8)
+    except Exception:
+        n = 0
+    for i in range(n):
+        b = btns.nth(i)
+        try:
+            t = "".join((await b.inner_text() or "").split())
+        except Exception:
+            t = ""
+        try:
+            cls = await b.get_attribute("class") or ""
+        except Exception:
+            cls = ""
+        meta.append((b, t, cls))
+
+    cands: list[tuple[Locator, str]] = []
+    used: set[int] = set()
+    for i, (b, t, _cls) in enumerate(meta):
+        if t and any(x in t for x in texts):
+            cands.append((b, t))
+            used.add(i)
+    if prefer_non_primary:
+        for i, (b, t, cls) in enumerate(meta):
+            if i in used:
+                continue
+            if "el-button" in cls and "primary" not in cls:
+                cands.append((b, t or "取消(结构兜底)"))
+    if not cands:
+        return ""
+
+    b, label = cands[0]
+    for attempt in range(1, 4):
+        try:
+            if attempt == 1:
+                await b.scroll_into_view_if_needed(timeout=1500)
+                await b.click(timeout=2000)
+            else:
+                await b.evaluate("el => el.click()")
+        except Exception:
+            try:
+                await b.evaluate("el => el.click()")
+            except Exception:
+                pass
+        try:
+            await box.wait_for(state="hidden", timeout=3000)
+            return label
+        except Exception:
+            await asyncio.sleep(0.4)
+    return ""
+
+
+async def _sweep_insurance_boxes(page: Page) -> int:
+    """扫一遍所有标签页/iframe，处理命中的保险金额提示框（不等待、不轮询）
+
+    返回处理掉的提示框个数。识别到但关不掉 → 抛 RuntimeError（不再静默继续，
+    否则遮罩留在页面上，后面所有点击都会落空，案件假死）。
+    """
+    handled = 0
+    stuck: list[str] = []
+    try:
+        pages = list(dict.fromkeys([page, *page.context.pages]))
+    except Exception:
+        pages = [page]
+    for pg in pages:
+        try:
+            frames = list(pg.frames)
+        except Exception:
+            continue
+        for fr in frames:
+            try:
+                if not await fr.evaluate(_MSG_BOX_PROBE_JS):
+                    continue
+            except Exception:
+                pass
+            for sel in _INSURANCE_BOX_SELECTORS:
+                try:
+                    loc = fr.locator(sel)
+                    cnt = await loc.count()
+                except Exception:
+                    continue
+                if cnt == 0:
+                    continue
+                hit = False
+                for i in range(min(cnt, 3)):
+                    box = loc.nth(i)
+                    try:
+                        if not await box.is_visible():
+                            continue
+                    except Exception:
+                        continue
+                    flat = await _box_text(box)
+                    if not flat:
+                        continue
+                    if "是否重新报价" in flat or "报价总额超过保险金额" in flat:
+                        btn_texts = ("取消", "取 消")
+                        kind = "报价总额超保险金额 → 取消（不重新报价）"
+                        non_primary = True
+                    elif (("标的车报价" in flat or "合计金额" in flat or "报价合计" in flat)
+                          and "保险金额" in flat and "提交下一节点" in flat):
+                        btn_texts = ("确定", "确 定", "确认")
+                        kind = "标的车报价合计大于保险金额 → 确定（继续提交）"
+                        non_primary = False
+                    else:
+                        continue
+                    label = await _click_box_button(box, btn_texts, prefer_non_primary=non_primary)
+                    if label:
+                        handled += 1
+                        hit = True
+                        print(f"  [✓] 保险金额提示框：{kind}（按钮『{label}』）")
+                        log_audit(f"保险金额提示框：{kind}（按钮『{label}』）")
+                        await _clear_orphan_vmodal(pg)
+                    else:
+                        stuck.append(flat[:160])
+                    break
+                if hit:
+                    break
+    if stuck:
+        raise RuntimeError(
+            "保险金额提示框关不掉（已试文字匹配 / 结构兜底 / JS 点击各 3 轮）："
+            + " | ".join(stuck)[:300])
+    return handled
+
+
+async def handle_insurance_amount_dialogs(page: Page, timeout: float = 8.0,
+                                          quiet: float = 1.0,
+                                          first_wait: float = 2.5) -> int:
     """处理『报价完成 / 提交上级』点『提交』后弹出的两个保险金额提示框
 
     ① 报价总额超过保险金额(…元)的70%,是否重新报价  → 点『取消』（不重新报价）
     ② 标的车报价"合计"金额大于车辆保险金额(…元)请确定是否提交下一节点! → 点『确定』（继续提交）
 
-    两个框可能连续弹出，这里循环处理直到 1.2 秒内无新提示框。
     返回处理掉的提示框数量（0 = 没弹）。
+    与旧实现的差别（生产 2026-12-17 两单卡死在这里）：
+      · 旧版「没弹框就 1.2 秒退出」，而该框实测在点『提交』后 2 秒以上才弹，
+        于是没人去关它 → 『报价任务提交』弹框永远不出现 → 案件卡死。
+      · 新版：没弹框也至少等 first_wait 秒；弹过框就继续盯 quiet 秒看有没有连弹；
+        识别到却关不掉直接抛错，不再静默继续。
     """
-    deadline = time.monotonic() + max(0.0, timeout)
+    start = time.monotonic()
+    deadline = start + max(0.0, timeout)
     handled = 0
-    idle_since = None
-
-    while time.monotonic() < deadline:
-        acted = False
-        for pg in list(dict.fromkeys([page, *page.context.pages])):
-            for fr in pg.frames:
-                for sel in _INSURANCE_BOX_SELECTORS:
-                    try:
-                        box = fr.locator(sel).last
-                        if await box.count() == 0 or not await box.is_visible():
-                            continue
-
-                        # 优先读 message 区域，避免标题/按钮文案干扰关键字匹配
-                        text = ""
-                        for msg_sel in (".el-message-box__message", ".el-message-box__content",
-                                        ".modal-body", ".layui-layer-content"):
-                            m = box.locator(msg_sel).first
-                            if await m.count() > 0:
-                                text = await m.inner_text() or ""
-                                if text.strip():
-                                    break
-                        if not text.strip():
-                            text = await box.inner_text() or ""
-                        flat = "".join(text.split())
-
-                        # ① 报价总额超过保险金额(…元)的70%,是否重新报价 → 点『取消』
-                        #    关键字按用户明确要求拆成两段匹配，避免误伤其他含"是否重新报价"的弹窗
-                        #    忽略中间的个案差异（车型、金额、保险类型均可不同）
-                        if "报价总额超过保险金额" in flat and "是否重新报价" in flat:
-                            btn_candidates = ("取消",)
-                            kind = "报价总额超保险金额 → 取消（不重新报价）"
-                        # ② 标的车报价"合计"金额大于车辆保险金额(…元)请确定是否提交下一节点! → 点『确定』
-                        elif ("标的车报价" in flat or "合计金额" in flat) and "保险金额" in flat and "提交下一节点" in flat:
-                            btn_candidates = ("确定", "确 定")
-                            kind = "标的车报价合计大于保险金额 → 确定（继续提交）"
-                        else:
-                            continue
-
-                        clicked = False
-                        for bt in btn_candidates:
-                            btn = box.locator(
-                                f"button:has-text('{bt}'), .el-button:has-text('{bt}'), "
-                                f"[role='button']:has-text('{bt}'), a:has-text('{bt}')").first
-                            if await btn.count() == 0 or not await btn.is_visible():
-                                continue
-                            await btn.click(timeout=4000)
-                            clicked = True
-                            break
-                        if not clicked:
-                            continue
-
-                        handled += 1
-                        acted = True
-                        print(f"  [✓] 保险金额提示框：{kind}")
-                        log_audit(f"保险金额提示框：{kind}")
-                        try:
-                            await box.wait_for(state="hidden", timeout=5000)
-                        except Exception:
-                            await asyncio.sleep(0.5)
-                        await human_delay()
-                        break
-                    except Exception:
-                        continue
-                if acted:
-                    break
-            if acted:
+    last_hit = start
+    while True:
+        n = await _sweep_insurance_boxes(page)
+        now = time.monotonic()
+        if n:
+            handled += n
+            last_hit = now
+            continue  # 立刻再看一轮（两个框可能连着弹）
+        if handled:
+            if now - last_hit >= quiet:
                 break
-
-        if acted:
-            idle_since = None
-            continue
-        if idle_since is None:
-            idle_since = time.monotonic()
-        elif time.monotonic() - idle_since >= 1.2:
+        elif now - start >= min(first_wait, max(0.0, timeout)):
+            break
+        if now >= deadline:
             break
         await asyncio.sleep(0.3)
-
     return handled
 
 
@@ -6029,18 +6194,38 @@ async def _handle_localized_part_50k_dialog(page: Page, timeout: float = 5.0) ->
 
 
 async def _quote_wait_submit_dialog(page: Page, timeout: float = 12.0):
-    """等『报价任务提交』对话框出现 → 返回其 locator；超时/不可见返回 None"""
+    """等『报价任务提交』对话框出现 → 返回 (locator | None, 等待期间处理掉的保险提示框数量)
+
+    生产问题（2026-12-17）：点『提交』后『报价总额超过保险金额70%』提示框要 2 秒以上
+    才弹，只在点完提交的那一瞬间扫一遍就会漏掉 → 提示框留在屏幕上，提交弹窗永远不出现。
+    这里把保险金额提示框的清扫织进轮询：无论它多晚弹出来，都会被点『取消』关掉。
+    """
     deadline = time.monotonic() + max(0.0, timeout)
+    swept = 0
+    next_sweep = time.monotonic()
     while True:
         for sel in _QUOTE_SUBMIT_DIALOG_SELS:
             try:
                 loc = page.locator(sel).first
                 if await loc.count() > 0 and await loc.is_visible():
-                    return loc
+                    return loc, swept
             except Exception:
                 continue
-        if time.monotonic() >= deadline:
-            return None
+        now = time.monotonic()
+        if now >= next_sweep:
+            next_sweep = now + 0.6
+            try:
+                n = await _sweep_insurance_boxes(page)
+                if n:
+                    swept += n
+            except RuntimeError as exc:
+                print(f"  [!] {exc}")
+                log_audit(f"等待提交弹窗期间保险金额提示框处理失败：{exc}")
+                next_sweep = now + 3.0
+            except Exception:
+                next_sweep = now + 3.0
+        if now >= deadline:
+            return None, swept
         await asyncio.sleep(0.3)
 
 
@@ -7185,6 +7370,34 @@ async def step_read_opinion_and_decide(page: Page, context: dict, **kwargs) -> d
 
 
 @register_step(desc="报价处理 → 报价完成 → 提交任务")
+async def _is_quote_page(page: Page) -> bool:
+    """当前标签页是不是『报价处理』页
+
+    生产实测（2026-12-17）：高额分支平级移交后如果没真正回到报价页，
+    STEP 9 会在任务列表页上找『提交』，结果点到表头『任务提交人』，
+    弹窗不出现却仍报成功，案件滞留在『已接收』。这里先做页面身份校验。
+    """
+    try:
+        url = (page.url or "").lower()
+    except Exception:
+        return False
+    if "/quote/" in url:
+        return True
+    markers = (
+        SELECTORS_PORTAL["quote_opinion_section"],
+        ".picc-bottom-bar", "#editButtons", "#submit-quote-btn",
+        ".quote-card", ".amount-summary",
+    )
+    for fr in page.frames:
+        for sel in markers:
+            try:
+                if await fr.locator(sel).count() > 0:
+                    return True
+            except Exception:
+                continue
+    return False
+
+
 async def step_quote_finalize(page: Page, context: dict, **kwargs) -> None:
     print(f"\n🔹 STEP 9: 报价处理 → 报价完成 → 提交任务")
     from bot.config import SELECTORS_PORTAL as SP
@@ -7260,9 +7473,20 @@ async def step_quote_finalize(page: Page, context: dict, **kwargs) -> None:
                 context["transfer_back_needed"] = True
                 return
 
+    # ========== 0.0) 页面身份校验：必须站在『报价处理』页上 ==========
+    # 高额分支平级移交/快速链接失败时会停在任务列表页，旧代码在这页上点『提交』，
+    # 实际点到表头『任务提交人』，弹窗不出现却报成功（生产 2026-12-17 13 例）。
+    if not await _is_quote_page(page):
+        cur = ""
+        try:
+            cur = (page.url or "")[:160]
+        except Exception:
+            pass
+        raise RuntimeError(
+            f"当前页面不是『报价处理』页（{cur}）→ 无法提交报价，已中断（不按成功处理）")
+
     # ========== 0) 决定提交路径 ==========
-    # 规则优先级（从上到下）：
-    #   ① 改过报价 / 取消过直供价 / 报价汇总换件金额 ≠ 定损汇总换件金额
+    # 规则优先级（从上到下）：    #   ① 改过报价 / 取消过直供价 / 报价汇总换件金额 ≠ 定损汇总换件金额
     #      → 一定提给『车辆定损』（回定损环节同步换件金额），不管有没有核损汇总
     #   ② 没改价 + 无「核损汇总」行 → 『一级车辆核损』
     #   ③ 没改价 + 有「核损汇总」行 → 保持系统默认路径
@@ -7298,14 +7522,28 @@ async def step_quote_finalize(page: Page, context: dict, **kwargs) -> None:
         print(f"  [i] {why} → 提交路径保持系统默认")
 
     # 人工等效：提交对话框已被人工点开 → 跳过前面动作，直接点『提交任务』
-    dialog = await _quote_wait_submit_dialog(page, timeout=1.0)
+    dialog, _ = await _quote_wait_submit_dialog(page, timeout=1.0)
     if dialog is not None:
         print("  [i] 提交对话框已弹出（可能人工已操作）→ 跳过选业务动作与提交")
         log_audit("跳过报价提交前置动作（对话框已弹出）")
     else:
         # ========== 1) 选业务动作（Element UI el-select 下拉） ==========
         # 生产实测：业务动作不是 radio，是 el-select 下拉，选项文字：报价完成/退回/提交上级
-        await _quote_pick_biz_action(page, SP["quote_biz_done_text"])
+        # 选不上就不能提交：带着默认动作提交等于把案件交给错误的下一个环节。
+        biz_ok = await _quote_pick_biz_action(page, SP["quote_biz_done_text"])
+        if not biz_ok:
+            raise RuntimeError(
+                f"未能把业务动作设为『{SP['quote_biz_done_text']}』"
+                "（下拉未出现或选项未命中）→ 中断，避免用错误动作提交")
+
+        # 选完业务动作也可能先弹保险金额提示框（生产截图里业务动作下拉还开着、提示框已弹出）
+        # → 提交前先清一轮，否则遮罩会吃掉后面的『提交』点击
+        try:
+            _pre = await _sweep_insurance_boxes(page)
+            if _pre:
+                print(f"  [i] 提交前已处理 {_pre} 个保险金额提示框")
+        except RuntimeError as exc:
+            raise RuntimeError(f"提交前{exc}") from None
 
         # ========== 2) 滚到底部点『提交』按钮 ==========
         opinion_section = page.locator(SP["quote_opinion_section"])
@@ -7325,6 +7563,8 @@ async def step_quote_finalize(page: Page, context: dict, **kwargs) -> None:
         # ========== 2.1) 保险金额类提示框（提交后可能连续弹两个） ==========
         # ① 报价总额超过保险金额(…元)的70%,是否重新报价 → 取消
         # ② 标的车报价"合计"金额大于车辆保险金额(…元)请确定是否提交下一节点! → 确定
+        # 注意：该框实测可能晚 2 秒以上才弹，这里等不到也不会「提前收工」，
+        #       后续等待提交弹窗的轮询还会继续扫（同一条规则）。
         insurance_handled = await handle_insurance_amount_dialogs(page)
 
         # ========== 2.2) 『请提交远程操作平台处理』提示框 → 分中心报价 ==========
@@ -7349,8 +7589,10 @@ async def step_quote_finalize(page: Page, context: dict, **kwargs) -> None:
 
         # ========== 3) 等『报价任务提交』对话框弹出 ==========
         # 生产 DOM：div[role=dialog][aria-label="报价任务提交"].el-dialog（宽 880px）
-        dialog = await _quote_wait_submit_dialog(
+        # 等待期间会周期性清扫保险金额提示框（晚弹也能关掉）
+        dialog, _swept = await _quote_wait_submit_dialog(
             page, timeout=8.0 if insurance_handled else 15.0)
+        insurance_handled += _swept
         if dialog is None and insurance_handled:
             # 点『取消』（不重新报价）后若提交被中断 → 再点一次『提交』继续
             print("  [i] 处理保险金额提示后未见『报价任务提交』→ 再点一次『提交』继续")
@@ -7364,13 +7606,15 @@ async def step_quote_finalize(page: Page, context: dict, **kwargs) -> None:
                 pass
             await human_delay()
             await handle_insurance_amount_dialogs(page)
-            dialog = await _quote_wait_submit_dialog(page, timeout=15.0)
+            dialog, _swept2 = await _quote_wait_submit_dialog(page, timeout=15.0)
+            insurance_handled += _swept2
 
         if dialog is not None:
             print("  [✓] 报价任务提交对话框已弹出")
         else:
-            print("  [i] 提交对话框未弹出（可能人工已确认），继续检查结果")
+            print("  [!] 提交对话框未弹出 → 必须拿到成功提示才算提交（不再直接按成功处理）")
 
+    dialog_confirmed = dialog is not None
     if dialog is not None:
         # 按上面的规则改提交路径（改完再点提交任务）
         if path_target:
@@ -7388,17 +7632,27 @@ async def step_quote_finalize(page: Page, context: dict, **kwargs) -> None:
             except Exception:
                 print("  [i] 提交对话框仍显示 → 以结果提示为准")
         # 兜底：保险金额提示框若在『提交任务』之后才弹，也按同一规则处理
-        await handle_insurance_amount_dialogs(page, timeout=3.0)
+        # （此时提交结果以页面提示为准，关不掉只告警，不把已成功的单翻成失败）
+        try:
+            await handle_insurance_amount_dialogs(page, timeout=3.0, first_wait=2.0)
+        except RuntimeError as exc:
+            print(f"  [!] {exc}")
+            log_audit(f"提交任务后保险金额提示框处理失败：{exc}")
         await human_delay()
 
     # 校验结果：权限不足 → 抛异常（由 main 的兜底路由接管）；成功提示 → 正常结束
-    await _wait_page_result(
+    tip = await _wait_page_result(
         page,
         success_keywords=["报价任务已成功提交", "提交成功", "操作成功"],
         timeout=DEFAULT_TIMEOUT,
         strict=False,
         label="报价完成提交",
     )
+    # 生产实测（2026-12-17）：13 次『提交对话框未弹出』全被当成成功，
+    # 案件其实一直留在『已接收』。没有弹窗又没有成功提示 → 判为未提交。
+    if not tip and not dialog_confirmed:
+        raise RuntimeError(
+            "报价完成提交未确认：『报价任务提交』对话框没有弹出，也没有成功提示 → 判为未提交")
 
     print(f"\n🎉 流程完成！报价任务已成功提交")
 
@@ -7426,7 +7680,7 @@ async def step_quote_finalize(page: Page, context: dict, **kwargs) -> None:
             pass
 
 
-async def _quote_pick_biz_action(page: Page, label_text: str) -> None:
+async def _quote_pick_biz_action(page: Page, label_text: str) -> bool:
     """报价页 el-select 业务动作下拉 → 点选指定文字的选项
 
     生产实测（2026-11-03）：业务动作区是 Element UI el-select 下拉框，
@@ -7444,7 +7698,7 @@ async def _quote_pick_biz_action(page: Page, label_text: str) -> None:
             await safe_click(radio_label, f"业务动作(radio) → {label_text}", timeout=1500)
             print(f"  [✓] 业务动作(radio) → {label_text}")
             await human_delay()
-            return
+            return True
         except Exception:
             pass
 
@@ -7454,23 +7708,43 @@ async def _quote_pick_biz_action(page: Page, label_text: str) -> None:
         # 再兜一层：直接找 label 含「业务动作」的 el-select
         trigger = page.locator(".el-form-item").filter(has_text="业务动作").locator(".el-input").first
     if await trigger.count() == 0:
-        print(f"  [!] 未找到业务动作下拉触发器 → 跳过（可能已默认选中）")
-        return
+        # 没有下拉不代表没设好：读当前显示值，已经是目标动作才放行
+        cur = ""
+        try:
+            cur = (await page.evaluate("""() => {
+              const items = [...document.querySelectorAll('.el-form-item')];
+              for (const it of items) {
+                const lab = it.innerText || '';
+                if (lab.indexOf('业务动作') < 0) continue;
+                const inp = it.querySelector('input');
+                if (inp && inp.value) return (inp.value || '').trim();
+                const sel = it.querySelector('.el-input__inner');
+                if (sel) return (sel.textContent || sel.getAttribute('value') || '').trim();
+              }
+              return '';
+            }""") or "").strip()
+        except Exception:
+            cur = ""
+        if label_text in cur:
+            print(f"  [i] 业务动作已是『{cur}』→ 无需选择")
+            return True
+        print(f"  [!] 未找到业务动作下拉触发器（当前值={cur or '未读到'}）→ 无法确认动作")
+        return False
 
     try:
         await trigger.scroll_into_view_if_needed(timeout=3000)
         await trigger.click(timeout=5000)
     except Exception as exc:
         print(f"  [!] 点击业务动作下拉触发器失败: {exc}")
-        return
+        return False
 
     # 等 dropdown 出现
     try:
         items = page.locator(SP["quote_biz_dropdown_item"])
         await items.first.wait_for(state="visible", timeout=4000)
     except Exception:
-        print("  [!] 业务动作下拉未出现 → 跳过")
-        return
+        print("  [!] 业务动作下拉未出现 → 无法确认动作")
+        return False
 
     # 点匹配文字的选项
     target = page.locator(f"{SP['quote_biz_dropdown_item']}:has-text('{label_text}')").first
@@ -7479,7 +7753,7 @@ async def _quote_pick_biz_action(page: Page, label_text: str) -> None:
             await safe_click(target, f"业务动作下拉 → {label_text}", timeout=4000)
             print(f"  [✓] 业务动作(el-select) → {label_text}")
             await human_delay()
-            return
+            return True
         except Exception as exc:
             print(f"  [!] 点击业务动作选项 {label_text} 失败: {exc}")
 
@@ -7496,11 +7770,12 @@ async def _quote_pick_biz_action(page: Page, label_text: str) -> None:
                 await safe_click(it, f"业务动作下拉 → {label_text} (兜底)", timeout=3000)
                 print(f"  [✓] 业务动作(el-select 兜底) → {label_text}")
                 await human_delay()
-                return
+                return True
             except Exception:
                 continue
 
     print(f"  [!] 业务动作下拉未找到『{label_text}』选项")
+    return False
 
 
 # ============================================================
@@ -7783,7 +8058,7 @@ async def step_quote_return_for_color_parts(page: Page, context: dict, **kwargs)
     dialog = None
     deadline = time.monotonic() + 20.0
     while time.monotonic() < deadline:
-        dialog = await _quote_wait_submit_dialog(quote_page, timeout=0.5)
+        dialog, _swept = await _quote_wait_submit_dialog(quote_page, timeout=0.5)
         if dialog is not None:
             break
         # 二次提交后可能先弹一个无标题确认框（close_alert），点掉后才是提交弹窗
@@ -7961,7 +8236,7 @@ async def step_quote_submit_superior(page: Page, context: dict, **kwargs) -> dic
         await safe_click(confirm, "报价提交确认（进入报价任务提交）")
         await human_delay()
 
-    dialog = await _quote_wait_submit_dialog(page, timeout=15.0)
+    dialog, _swept = await _quote_wait_submit_dialog(page, timeout=15.0)
     if dialog is None:
         raise RuntimeError(
             "提交上级后未出现『报价任务提交』弹窗（选择器待真机确认："
