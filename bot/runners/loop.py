@@ -348,6 +348,27 @@ async def _loop_body(env, spec: EnvSpec, *,
                     except Exception:
                         pass
                 await asyncio.sleep(2)
+            elif route == "exception_skip":
+                processed_count += 1
+                _mark_processed(claim)
+                all_results.append(result)
+                result.status = "skipped"
+                skipped_count += 1
+                note = "例外清单跳过处理"
+                skipped_list.append((claim, "例外清单", note))
+                write_ledger(claim, result.vehicle, result.parts,
+                             status="skipped", note=note, skip_step="例外清单")
+                finalize_record(rec, status="skipped", route=route,
+                                data=snapshot(ctx, result, route))
+                record_skip(claim, "例外清单", note)
+                print(f"\n  🚫 #{processed_count} {claim} 例外清单 → 已点开，跳过后续处理")
+                log_run(f"#{processed_count} {claim} 例外清单跳过处理")
+                if logger:
+                    try:
+                        logger(f"🚫 #{processed_count} {claim} 例外清单 → 已点开，跳过后续处理")
+                    except Exception:
+                        pass
+                await asyncio.sleep(2)
             elif route == "skip_by_opinion":
                 processed_count += 1
                 _mark_processed(claim)

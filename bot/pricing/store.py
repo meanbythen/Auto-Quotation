@@ -79,6 +79,13 @@ CREATE TABLE IF NOT EXISTS claim_color_return_history (
     note        TEXT DEFAULT ''
 );
 
+-- 例外清单：用户手工登记、必须人工处理 → 扫描到直接跳过，不自动处理
+CREATE TABLE IF NOT EXISTS claim_exception_list (
+    claim_no  TEXT PRIMARY KEY,
+    note      TEXT DEFAULT '',
+    added_at  TEXT NOT NULL
+);
+
 -- 报价处理意见语料（P0：只采集，不改变执行）
 CREATE TABLE IF NOT EXISTS opinion_corpus (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -904,6 +911,88 @@ class PriceStore:
                     " pass_count=claim_color_return_history.pass_count+1,"
                     " note=excluded.note",
                     (claim_no, ts, note))
+                self._conn.commit()
+            return True
+        except sqlite3.Error:
+            return False
+
+    # ---------- 例外清单（用户手工登记，必须人工处理 → 不自动处理） ----------
+    def is_exception_claim(self, claim_no: str) -> bool:
+        claim_no = (claim_no or "").strip().upper()
+        if not claim_no or self._conn is None:
+            return False
+        try:
+            with self._lock:
+                row = self._conn.execute(
+                    "SELECT 1 FROM claim_exception_list WHERE claim_no=?",
+                    (claim_no,)).fetchone()
+            return row is not None
+        except sqlite3.Error:
+            return False
+
+    def exception_claim_set(self) -> set:
+        """一次取出整份清单（循环扫描每轮调用一次即可）"""
+        if self._conn is None:
+            return set()
+        try:
+            with self._lock:
+                rows = self._conn.execute(
+                    "SELECT claim_no FROM claim_exception_list").fetchall()
+            return {(r[0] or "").strip().upper() for r in rows if r and r[0]}
+        except sqlite3.Error:
+            return set()
+
+    def add_exception_claim(self, claim_no: str, note: str = "") -> bool:
+        claim_no = (claim_no or "").strip().upper()
+        if not claim_no or self._conn is None:
+            return False
+        ts = _iso(_now())
+        try:
+            with self._lock:
+                self._conn.execute(
+                    "INSERT INTO claim_exception_list(claim_no, note, added_at)"
+                    " VALUES(?,?,?)"
+                    " ON CONFLICT(claim_no) DO UPDATE SET"
+                    " note=excluded.note, added_at=excluded.added_at",
+                    (claim_no, note or "", ts))
+                self._conn.commit()
+            return True
+        except sqlite3.Error:
+            return False
+
+    def remove_exception_claim(self, claim_no: str) -> bool:
+        claim_no = (claim_no or "").strip().upper()
+        if not claim_no or self._conn is None:
+            return False
+        try:
+            with self._lock:
+                self._conn.execute(
+                    "DELETE FROM claim_exception_list WHERE claim_no=?",
+                    (claim_no,))
+                self._conn.commit()
+            return True
+        except sqlite3.Error:
+            return False
+
+    def list_exception_claims(self) -> list:
+        """返回 [(报案号, 备注, 添加时间), ...]，按添加时间倒序"""
+        if self._conn is None:
+            return []
+        try:
+            with self._lock:
+                rows = self._conn.execute(
+                    "SELECT claim_no, note, added_at FROM claim_exception_list"
+                    " ORDER BY added_at DESC").fetchall()
+            return [(r[0], r[1] or "", r[2]) for r in rows]
+        except sqlite3.Error:
+            return []
+
+    def clear_exception_claims(self) -> bool:
+        if self._conn is None:
+            return False
+        try:
+            with self._lock:
+                self._conn.execute("DELETE FROM claim_exception_list")
                 self._conn.commit()
             return True
         except sqlite3.Error:

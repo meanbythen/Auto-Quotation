@@ -177,6 +177,13 @@ class PriceService:
     def mark_claim_color_returned(self, claim_no: str, note: str = "") -> bool:
         return self.store.mark_claim_color_returned(claim_no, note=note)
 
+    # ---------- 例外清单（用户手工登记，必须人工处理 → 点开后跳过） ----------
+    def is_exception_claim(self, claim_no: str) -> bool:
+        return self.store.is_exception_claim(claim_no)
+
+    def exception_claim_set(self) -> set:
+        return self.store.exception_claim_set()
+
     # ---------- 统计 ----------
     def stats(self) -> CacheStats:
         return self.store.stats()

@@ -386,6 +386,7 @@ async def _wait_page_result(
     loop = asyncio.get_event_loop()
     deadline = loop.time() + timeout / 1000.0
     tip_text = ""
+    next_ins_sweep = loop.time()
     try:
         while True:
             tip_text = await _read_tip_text(page, tip_key)
@@ -407,6 +408,14 @@ async def _wait_page_result(
                     return kw
             if loop.time() >= deadline:
                 break
+            # 等结果期间按专用规则清扫业务提示框（70% 重新报价→取消 等），
+            # 避免点『提交』后 2 秒以上才弹的框遮住结果提示导致误判
+            if loop.time() >= next_ins_sweep:
+                next_ins_sweep = loop.time() + 1.2
+                try:
+                    await _sweep_insurance_boxes(page)
+                except Exception:
+                    pass
             await asyncio.sleep(0.3)
 
         if strict:
@@ -2232,7 +2241,8 @@ _FIND_CONFIRM_JS = """() => {
   btn.setAttribute('data-bot-confirm', '1');
   return {
     tag: best.tagName, cls: best.className, z: bestZ,
-    btn: (btn.innerText || btn.value || '').trim()
+    btn: (btn.innerText || btn.value || '').trim(),
+    text: (best.innerText || '').slice(0, 400)
   };
 }
 """
@@ -2284,6 +2294,22 @@ async def confirm_dialog(page: Page, timeout: float = 10.0) -> bool:
     deadline = time.monotonic() + timeout
     seen = set()  # 去重：同一个弹窗不要反复点
 
+    # 黑名单：以下业务提示框应由专用 handler 按正确按钮处理，
+    # 通用 confirm_dialog 一律跳过不碰，否则会点错『确定』（三层策略都要遵守）
+    _SKIP_KEYWORDS = (
+        # ① 报价总额超过保险金额 + 是否重新报价 → 必须点『取消』
+        ("报价总额超过保险金额", "是否重新报价"),
+        # ② 已本地化换件超 5 万 → 专用 handler 会走分中心报价分支
+        ("已本地化换件", "5万元"),
+        # ③ 标的车报价合计金额大于保险金额 → 专用 handler 链路更完整
+        ("标的车报价", "保险金额", "提交下一节点"),
+        # ④ 直供拟采购提示 → 必须点『否』（专用 handler 处理）
+        ("直供平台询价状态已接受", "拟采购"),
+    )
+
+    def _is_business_box(flat_text: str) -> bool:
+        return any(all(k in flat_text for k in kw_pair) for kw_pair in _SKIP_KEYWORDS)
+
     while time.monotonic() < deadline:
         for pg in list(dict.fromkeys([page, *page.context.pages])):
             for fr in pg.frames:
@@ -2298,19 +2324,8 @@ async def confirm_dialog(page: Page, timeout: float = 10.0) -> bool:
                             box_text = await box.inner_text() or ""
                             flat = "".join(box_text.split())
 
-                            # 黑名单：以下业务提示框应由专用 handler 按正确按钮处理，
-                            # 通用 confirm_dialog 一律跳过不碰，否则会点错"确定"
-                            _SKIP_KEYWORDS = (
-                                # ① 报价总额超过保险金额 + 是否重新报价 → 必须点"取消"
-                                ("报价总额超过保险金额", "是否重新报价"),
-                                # ② 已本地化换件超 5 万 → 专用 handler 会走分中心报价分支
-                                ("已本地化换件", "5万元"),
-                                # ③ 标的车报价合计金额大于保险金额 → 专用 handler 链路更完整
-                                ("标的车报价", "保险金额", "提交下一节点"),
-                                # ④ 直供拟采购提示 → 必须点"否"（专用 handler 处理）
-                                ("直供平台询价状态已接受", "拟采购"),
-                            )
-                            if any(all(k in flat for k in kw_pair) for kw_pair in _SKIP_KEYWORDS):
+                            # 业务提示框（70% 重新报价等）→ 交给专用 handler，绝不点『确定』
+                            if _is_business_box(flat):
                                 continue
 
                             sig = (frame_key, sel, box_text)
@@ -2340,6 +2355,10 @@ async def confirm_dialog(page: Page, timeout: float = 10.0) -> bool:
                     except Exception:
                         continue
                     if info:
+                        # 业务提示框（70% 重新报价等）：JS 兜底同样必须遵守黑名单，
+                        # 否则会点成『确定』= 重新报价（生产 2026-12-23 多单卡死根因）
+                        if _is_business_box("".join(str(info.get("text") or "").split())):
+                            continue
                         sig = (frame_key, "js-fallback", info.get("cls", ""))
                         if sig in seen:
                             continue
@@ -3588,6 +3607,35 @@ async def _detect_non_black_part_names(scope, context: dict, prefer=None) -> Non
             color_returned_before = get_price_service().claim_color_returned_before(cur)
         except Exception:
             color_returned_before = False
+    # 兜底：老版本写退回历史失败（PriceService 未转发 → AttributeError 被吞掉），
+    # 但报价页『意见列表』里还留着我们上次写的蓝色/纯橙色退回意见。
+    # 生产实证 2026-12-17 RDAA2026110000N0602225 退回成功却无历史行，
+    # 2026-12-23 二次进入又走退回 → 这里按意见文本补判并补记历史。
+    if cur and not color_returned_before:
+        try:
+            qpage = context.get("quote_page")
+            if qpage is not None and not qpage.is_closed():
+                found = False
+                for qfr in (getattr(qpage, "frames", None) or [qpage]):
+                    try:
+                        qtxt = (await qfr.evaluate(
+                            "() => document.body ? document.body.innerText : ''")) or ""
+                    except Exception:
+                        continue
+                    if ("带VIN匹配的EPC截图" in qtxt) or ("橙色字体配件请用" in qtxt):
+                        found = True
+                        break
+                if found:
+                    color_returned_before = True
+                    print("  [i] 意见列表含历史蓝色/橙色退回意见 → 本次零件颜色视同正常（补记退回历史）")
+                    log_audit(f"意见列表命中历史颜色退回意见 → 颜色视同正常 | {cur}")
+                    try:
+                        from bot.pricing import get_price_service as _gps
+                        _gps().mark_claim_color_returned(cur, note="backfill:opinion")
+                    except Exception:
+                        pass
+        except Exception:
+            pass
     cands = []
     for fr in frames:
         try:
@@ -4386,6 +4434,21 @@ async def _market_check_ban(page: Page, enabled: bool = True) -> str:
             body_text = await page.content() or ""
         except Exception:
             return ""
+
+    # ① 先认「登录表单」：一车一件会话过期时页面会出现「获取短信验证码 / 接收语音验证码」，
+    #    这不是封禁。只跳过本轮比价并短暂冷却，人工重新登录后即可恢复，
+    #    避免把登录页误判成封禁而整单跳过（2026-12-22 生产 RDAA2026110000N0622997）。
+    low = body_text.lower()
+    if any(k.lower() in low for k in getattr(cfg, "MARKET_LOGIN_KEYWORDS", ())):
+        msg = ("🔐 一车一件会话过期/未登录（页面出现登录表单，非封禁）"
+               "→ 本轮跳过比价，请人工重新登录")
+        print(f"\n{msg}")
+        log_audit(msg)
+        with _market_ban_lock:
+            _market_ban_until = time.monotonic() + getattr(
+                cfg, "MARKET_LOGIN_COOLDOWN", 600)
+        return msg
+
     kw, ctx = _market_ban_hit(body_text)
     if kw:
         msg = f"🚨 一车一件触发反爬/封禁机制！关键词『{kw}』上下文: …{ctx}…"
@@ -4733,8 +4796,12 @@ async def step_market_vin_search(page: Page, context: dict, **kwargs) -> Page:
         await _market_rate_wait("vin", rate_enabled=_rate_on, breaker_enabled=_breaker_on)
         if _rate_on:
             await _market_humanize(page)
-        if _breaker_on and await _market_check_ban(page):
-            raise RuntimeError("一车一件触发反爬封禁，已进入自动休眠")
+        if _breaker_on:
+            _ban_msg = await _market_check_ban(page)
+            if _ban_msg:
+                # 统一保留「反爬封禁」字样，供上层 _is_market_ban 识别降级为定损价；
+                # 后面补上真实原因（封禁 / 登录表单）便于看日志区分
+                raise RuntimeError(f"一车一件触发反爬封禁，暂停比价：{_ban_msg}")
 
     async def _fill_and_search() -> None:
         await safe_fill(vin_input, vin, f"VIN码输入框 → {vin}")
@@ -6246,6 +6313,16 @@ async def _quote_click_submit_task(page: Page, dialog) -> bool:
             log_audit(f"提交任务前清理遮挡弹窗: {n} 个")
 
     # 第一轮：清理 + 点击
+    # 0) 业务提示框先按正确规则处理（70% 重新报价 → 取消）：
+    #    绝不能留给通用 dismiss_all_modals，否则会点成『确定』＝重新报价
+    try:
+        _ins = await _sweep_insurance_boxes(page)
+        if _ins:
+            print(f"  [i] 提交任务前先处理 {_ins} 个保险金额提示框（取消，不重新报价）")
+    except RuntimeError as exc:
+        print(f"  [!] {exc}")
+    except Exception:
+        pass
     try:
         cleared = await dismiss_all_modals(page, max_rounds=2, per_timeout=1.5)
         _log_cleared(cleared)
@@ -7170,6 +7247,16 @@ async def _quote_click_quick_process(page: Page) -> Optional[Page]:
     当成报价页继续操作 → 下一步抛 Target page, context or browser has been closed。
     因此这里改为轮询 context.pages（谁新、谁活着就用谁），绝不返回已关闭的页面。
     """
+    # 提交上级后平台常自动关闭原报价 tab：传入的页面可能已失效，
+    # 先换一个存活页面再找弹窗，避免在死页面上白等 10 秒
+    # （2026-12-22 生产 RDAA2026110000N0576583 报 TargetClosedError）。
+    try:
+        if page is None or page.is_closed():
+            print("  [i] 原报价页已被平台关闭 → 改用其它存活标签页查快速链接")
+            page = await _live_page(page)
+    except Exception:
+        pass
+
     if not await _quick_link_present(page, timeout=10.0):
         info = None
         try:
@@ -7178,7 +7265,6 @@ async def _quote_click_quick_process(page: Page) -> Optional[Page]:
             print(f"  [!] 查找『快速链接专栏』失败：{type(exc).__name__}: {exc}")
         print(f"  [!] 未找到『快速链接专栏 → 处理』（{(info or {}).get('reason', '')}）")
         return None
-
     try:
         ctx = page.context
         before = list(ctx.pages)
@@ -7409,6 +7495,7 @@ async def step_quote_finalize(page: Page, context: dict, **kwargs) -> None:
     # ========== 0) 高额分支：报价汇总『换件金额』> 4 万 → 业务动作『提交上级』 ==========
     # 一级报价权限上限 4 万；超过就直接提交上级（九级报价 / 市公司报价组），
     # 不再先试『报价完成』让系统拒一次。已提过上级（九级报价环节）不重复提交。
+    already_superior_case = False  # 标记：当前任务已在九级报价环节，step_quote_submit_superior 会直接返回
     if not context.get("high_amount_transferred"):
         threshold = float(kwargs.get("high_amount_threshold")
                           or context.get("high_amount_threshold")
@@ -7422,24 +7509,22 @@ async def step_quote_finalize(page: Page, context: dict, **kwargs) -> None:
             context["high_amount_transferred"] = True
             await step_quote_submit_superior(page, context, **_transfer_kwargs(kwargs))
 
-            # 已在九级报价环节（本单提过上级）→ 不再提交，直接平级移交 + 报价完成
-            if context.pop("already_superior", False):
-                print("  [i] 已在九级报价环节 → 直接平级移交回本人后报价完成")
-                context["transfer_back_needed"] = True
-                return
-
             # 分中心例外：单件换件 >5 万，已继续提交上级到分中心报价 → 本环节结束
             if context.get("branch_center_done"):
                 print("  ✅ 已继续提交上级到分中心报价 → 本环节结束（不平级移交）")
                 return
 
-            # 第一次提交上级成功后决定收回路径：
-            # 优先看『系统提示』弹窗里有没有快速链接专栏（实时信号，最可靠），
-            # 有 → 点『处理』→ 新报价页直接做『报价完成』；
-            # 没有 → 回退到平级移交回本工号后再报价完成。
-            # 不再依赖本地 SQLite 历史表预判『首次/二次接收』——弹窗内容才是最终依据。
-            print(f"  [i] {claim_no} 提交上级成功 → 检查弹窗快速链接专栏")
-            log_audit("提交上级成功 → 检查快速链接专栏（优先）")
+            # 统一优先看『系统提示』弹窗里有没有快速链接专栏（实时信号，最可靠）。
+            # 无论本次是否真的点击了『提交上级』（already_superior 说明任务已在九级报价），
+            # 都先尝试点『快速链接 → 处理』——有则直接回到报价页继续报价完成，
+            # 没有才回退到平级移交回本工号后再报价完成。
+            print(f"  [i] {claim_no} 检查弹窗快速链接专栏（优先）")
+            log_audit("提交上级后（含已在九级报价）→ 检查快速链接专栏")
+
+            already_superior_case = bool(context.pop("already_superior", False))
+            if already_superior_case:
+                print("  [i] 当前任务环节=九级报价 → 尝试快速链接专栏（而非直接平级移交）")
+                log_audit("已在九级报价 → 优先尝试快速链接专栏")
 
             new_page = await _quote_click_quick_process(page)
             if new_page is not None:
@@ -7466,9 +7551,10 @@ async def step_quote_finalize(page: Page, context: dict, **kwargs) -> None:
                 context["quick_process_done"] = True
                 after_quick_process = True
                 await asyncio.sleep(1.0)
-                print("  🔁 已在九级报价环节 → 业务动作改『报价完成』继续提交")
+                label = "（已在九级报价环节）" if already_superior_case else ""
+                print(f"  🔁 {label}已在九级报价环节 → 业务动作改『报价完成』继续提交")
             else:
-                print("  [i] 弹窗无快速链接专栏 → 走平级移交回本工号后再报价完成")
+                print(f"  [i] 弹窗无快速链接专栏 → 回退平级移交回本工号后再报价完成")
                 log_audit("弹窗无快速链接专栏 → 回退平级移交")
                 context["transfer_back_needed"] = True
                 return
@@ -7953,6 +8039,19 @@ async def _return_pick_eval_last_item(eval_page: Page) -> None:
     raise RuntimeError("评价页未找到可勾选的评价项（需至少选择一项才能提交）")
 
 
+def _mark_color_returned_history(claim_no: str, blue, orange) -> None:
+    """记录退回历史：该报案号二次进入时颜色视同正常（失败只告警，不影响本次提交）"""
+    try:
+        from bot.pricing import get_price_service
+        note = f"blue={len(blue)};orange={len(orange)}"
+        if not get_price_service().mark_claim_color_returned(claim_no, note=note):
+            print("  ⚠️ 退回历史写入失败（不影响本次提交）")
+            log_run(f"退回历史写入失败 | {claim_no}")
+    except Exception as exc:
+        print(f"  ⚠️ 退回历史写入异常: {type(exc).__name__}: {exc}")
+        log_run(f"退回历史写入异常 | {claim_no} | {type(exc).__name__}: {exc}")
+
+
 @register_step(desc="零件名称蓝色/纯橙色 → 业务动作『退回』→ 填意见 → 评分 → 提交任务",
                inputs=["claim_no"], outputs=["return_part_color"])
 async def step_quote_return_for_color_parts(page: Page, context: dict, **kwargs) -> None:
@@ -7997,8 +8096,35 @@ async def step_quote_return_for_color_parts(page: Page, context: dict, **kwargs)
         except Exception:
             await _return_click_box_btn(box)
     if eval_page is None or eval_page.is_closed():
-        eval_page = await _return_wait_eval_page(page, timeout=15.0)
+        eval_page = await _return_wait_eval_page(page, timeout=6.0)
     if eval_page is None or eval_page.is_closed():
+        # 生产实测（2026-12-23 RDAA2026110000N0602225/N0617830）：该案此前已完成过评分，
+        # 再次退回点『提交』不再进评价页，而是直接弹『报价任务提交』。
+        # 这里兜底：识别到提交弹窗就直接『提交任务』，不再空等评价页 25 秒后报错中断。
+        dialog, _swept = await _quote_wait_submit_dialog(page, timeout=8.0)
+        if dialog is not None:
+            print("  [i] 未出现评分页，平台直接弹出『报价任务提交』→ 跳过评分直接提交任务")
+            log_audit(f"退回提交：未进评价页，直接弹出报价任务提交 | {claim_no}")
+            await _quote_click_submit_task(page, dialog)
+            try:
+                await dialog.wait_for(state="hidden", timeout=8000)
+            except Exception:
+                pass
+            await _wait_page_result(
+                page,
+                success_keywords=["工作流提交成功", "提交成功", "操作成功"],
+                timeout=DEFAULT_TIMEOUT,
+                strict=False,
+                label="退回提交",
+            )
+            await asyncio.sleep(0.8)
+            try:
+                await dismiss_all_modals(page, max_rounds=2, per_timeout=2.0)
+            except Exception:
+                pass
+            print("  🎉 零件名称蓝色/纯橙色 → 退回流程已提交（无评分直达提交任务）")
+            _mark_color_returned_history(claim_no, blue, orange)
+            return
         raise RuntimeError("退回提交后未进入『案件质量评价』页 → 中断")
     context["evaluation_page"] = eval_page
     try:
@@ -8089,13 +8215,7 @@ async def step_quote_return_for_color_parts(page: Page, context: dict, **kwargs)
         pass
     print("  🎉 零件名称蓝色/纯橙色 → 退回流程已提交")
     # 记录退回历史：该报案号二次进入时默认资料已补齐，颜色视同正常
-    try:
-        from bot.pricing import get_price_service
-        note = f"blue={len(blue)};orange={len(orange)}"
-        if not get_price_service().mark_claim_color_returned(claim_no, note=note):
-            print("  ⚠️ 退回历史写入失败（不影响本次提交）")
-    except Exception as exc:
-        print(f"  ⚠️ 退回历史写入异常: {type(exc).__name__}")
+    _mark_color_returned_history(claim_no, blue, orange)
 
 
 # ============================================================
@@ -9135,6 +9255,12 @@ async def _transfer_fill_target(page: Page, target_input, target: str) -> None:
 
     生产实测：只输入完整工号（如 17247339）才有候选；
     输入少了会混入其他人员，多输入一个『-』则下拉直接变『无数据』。
+
+    2026-12-18 发现：Playwright `.type()` 偶发「静默失败」——方法正常返回但
+    Vue el-select 的 input 实际没有收到字符（焦点丢失 / 组件内部重渲染清空 /
+    readonly 被动态添加），远程搜索候选因此完全不出现，程序停在空输入框直到
+    超时。修复：type 之后立刻回读输入框值，若未包含工号则 JS 兜底注入
+    （el.value + input + change 事件），再继续后续候选定位。
     """
     code, name = _split_transfer_target(target)
     if not code:
@@ -9170,19 +9296,67 @@ async def _transfer_fill_target(page: Page, target_input, target: str) -> None:
             await asyncio.sleep(0.3)
         except Exception:
             pass
+
+        # —— 第一步：Playwright .type() 输入 ——
         try:
             await target_input.type(code, delay=60)
         except Exception as exc:
             raise RuntimeError(f"目标人员无法输入工号『{code}』: {exc}") from exc
-        print(f"  [i] 目标人员 输入工号『{code}』（第 {attempt} 次），等待候选...")
+
+        # —— 第二步：回读验证，确保字符真敲进去了 ——
+        actually_in_box = ""
+        try:
+            actually_in_box = (await target_input.input_value() or "").strip()
+        except Exception:
+            pass
+        code_found = code in actually_in_box
+
+        if not code_found:
+            print(f"  [!] 目标人员 .type() 执行完毕但输入框值=『{actually_in_box or '空'}』，"
+                  f"未包含工号『{code}』→ 改用 JS 兜底注入")
+            log_audit(f"平级移交：.type() 静默失败（输入框=『{actually_in_box or '空'}』）→ JS 注入")
+            # JS 兜底：直接设 value 并派发 Vue 监听的 input / change 事件，
+            # 必要时先去掉 readonly + focus，避免 Vue 组件拦截。
+            try:
+                await target_input.evaluate(
+                    f"el => {{"
+                    f"  el.removeAttribute('readonly');"
+                    f"  el.removeAttribute('disabled');"
+                    f"  el.focus();"
+                    f"  el.value = '{code}';"
+                    f"  el.dispatchEvent(new Event('input', {{bubbles:true}}));"
+                    f"  el.dispatchEvent(new Event('change', {{bubbles:true}}));"
+                    f"}}")
+                await asyncio.sleep(0.25)
+                actually_in_box = ""
+                try:
+                    actually_in_box = (await target_input.input_value() or "").strip()
+                except Exception:
+                    pass
+                code_found = code in actually_in_box
+            except Exception as exc:
+                print(f"  [!] JS 兜底注入也失败：{exc}")
+                log_audit(f"平级移交：JS 兜底注入失败 {exc}")
+
+        print(f"  [i] 目标人员 输入工号『{code}』（第 {attempt} 次，"
+              f"输入框当前=『{actually_in_box or '空'}』），等待候选...")
+
+        # —— 第三步：等候选下拉出现；没出现时把输入框值写进诊断 ——
         if not await _transfer_suggestion_visible(page, timeout=4.0):
             seen_now = await _transfer_visible_options(page)
-            print(f"  [!] 目标人员候选下拉未出现（可见项：{seen_now[:6] or '无'}）")
-            log_audit(f"平级移交：候选下拉未出现，可见项 {seen_now[:6]}")
+            print(f"  [!] 目标人员候选下拉未出现（可见项：{seen_now[:6] or '空'}；"
+                  f"输入框=『{actually_in_box or '空'}』）")
+            log_audit(
+                f"平级移交：候选下拉未出现，可见项 {seen_now[:6]}，"
+                f"输入框当前=『{actually_in_box or '空'}』")
+
         picked = await _transfer_pick_target(page, target, timeout=8.0)
         if not picked:
+            print(f"  [!] 目标人员候选里未找到『{target}』→ 第 {attempt} 次重试")
+            log_audit(f"平级移交：候选中未找到『{target}』→ 重试")
             continue
         await asyncio.sleep(0.4)
+
         # 关键：输入框里此刻本来就可能有刚敲进去的 17247339，
         # 必须确认候选真的落到输入框/已选标签上，否则就是“输入了没选中”。
         if not await _transfer_selection_confirmed(page, target_input, target, picked):
@@ -9461,31 +9635,57 @@ async def step_quote_reopen_finalize(page: Page, context: dict, **kwargs) -> Non
     log_audit(f"重新进入报价处理：报案号 {claim_no}")
 
     # 提交上级后原报价 tab 常被平台自动关闭 → 换一个可用页面再打开门户
-    page = await _live_page(page)
-    await page.goto(portal_url, wait_until="networkidle")
-    await asyncio.sleep(1)
-    # 生产门户点报案号在新标签页打开报价处理 → 用返回的页面对象继续
-    page = await step_home_click_claim(page, context, claim_no=claim_no)
-    try:
-        await page.wait_for_load_state("networkidle")
-    except Exception:
-        pass
-
+    # 平级移交刚把案件转回本人时，门户列表常有几秒延迟（2026-12-22 生产实测：
+    # 第 1 次点报案号 Timeout，列表里还查不到）→ 最多 3 轮「回首页 → 等一会儿 → 重新找」。
     submit_sels = list(QUOTE_SUBMIT_SELECTORS)
-    try:
-        await find_clickable(page, submit_sels, ["提交", "提交任务"],
-                             "报价处理页提交按钮", timeout=6000)
-    except RuntimeError:
-        # 兜底：部分站点点报案号后先到案件详情页，需要再点「报价处理」
-        entry = page.get_by_text("报价处理", exact=False).first
-        if await entry.count() > 0:
-            await safe_click(entry, "案件详情 → 报价处理（文本兜底）")
-            await human_delay()
+    last_err: Optional[Exception] = None
+    for attempt in (1, 2, 3):
+        page = await _live_page(page)
+        try:
+            await page.goto(portal_url, wait_until="networkidle")
+        except Exception:
+            pass
+        # 第 1 轮马上找（多数案件转回即可见）；后两轮多等一会儿，等平台列表刷新
+        await asyncio.sleep(2.0 if attempt == 1 else 7.0)
+        try:
+            # 生产门户点报案号在新标签页打开报价处理 → 用返回的页面对象继续
+            page = await step_home_click_claim(page, context, claim_no=claim_no)
+        except Exception as exc:
+            last_err = exc
+            print(f"  [!] STEP 9c 第 {attempt} 轮：首页未找到/点不开报案号 → "
+                  f"{'稍后重试' if attempt < 3 else '已用尽重试'}（{exc}）")
+            log_run(f"STEP 9c 第 {attempt} 轮未进入报价页 → 重试 | {claim_no} | {exc}")
+            continue
+        try:
+            await page.wait_for_load_state("networkidle")
+        except Exception:
+            pass
         try:
             await find_clickable(page, submit_sels, ["提交", "提交任务"],
-                                 "报价处理页提交按钮", timeout=12000)
-        except RuntimeError as exc:
-            raise RuntimeError(f"未能进入报案号 {claim_no} 的报价处理页：{exc}")
+                                 "报价处理页提交按钮", timeout=6000)
+        except RuntimeError:
+            # 兜底：部分站点点报案号后先到案件详情页，需要再点「报价处理」
+            entry = page.get_by_text("报价处理", exact=False).first
+            try:
+                if await entry.count() > 0:
+                    await safe_click(entry, "案件详情 → 报价处理（文本兜底）")
+                    await human_delay()
+            except Exception:
+                pass
+            try:
+                await find_clickable(page, submit_sels, ["提交", "提交任务"],
+                                     "报价处理页提交按钮", timeout=10000)
+            except RuntimeError as exc:
+                last_err = exc
+                print(f"  [!] STEP 9c 第 {attempt} 轮：报价页未就绪 → "
+                      f"{'稍后重试' if attempt < 3 else '已用尽重试'}")
+                log_run(f"STEP 9c 第 {attempt} 轮报价页未就绪 → 重试 | {claim_no}")
+                continue
+        last_err = None
+        break
+
+    if last_err is not None:
+        raise RuntimeError(f"未能进入报案号 {claim_no} 的报价处理页：{last_err}")
 
     # 复用 STEP 9：报价完成 → 提交 → 校验（若仍权限不足会再次抛出，不做静默成功）
     await step_quote_finalize(page, context)

@@ -340,6 +340,33 @@ async def run_claim_flow(env, ctx: dict, result: Optional[BotRunResult] = None,
                 raise
         ctx["quote_page"] = quote_page
 
+    # ==================== 例外清单：点开案件后直接跳过后续处理 ====================
+    # 用户手工登记「必须人工处理」的报案号：仍正常扫描、正常点开报价页，
+    # 点开后不做同步定损/比价/改价/报价，直接跳过并计入工作记录（备注：例外清单跳过处理）。
+    # 注意：get_price_service() 返回的是 PriceService 包装层，方法必须由它转发到 store，
+    # 否则 AttributeError 会被当成「不在清单」而漏跳过（v3.17.43 的漏跳过根因）。
+    _is_exception = False
+    try:
+        from bot.pricing import get_price_service as _get_price_service
+        _svc = _get_price_service()
+        if hasattr(_svc, "is_exception_claim"):
+            _is_exception = _svc.is_exception_claim(claim_no)
+        else:  # 防御：包装层缺方法时直接读底层 store，绝不静默当作非例外
+            _is_exception = _svc.store.is_exception_claim(claim_no)
+    except Exception as _exc_err:
+        print(f"  [!] 例外清单读取异常（按非例外继续）：{type(_exc_err).__name__}: {_exc_err}")
+        log_run(f"例外清单读取异常 | {claim_no} | {_exc_err}")
+        _is_exception = False
+    if _is_exception:
+        print(f"\n  🚫 {claim_no} 在『例外清单』中（需人工处理）→ 已点开，跳过后续处理")
+        log_audit(f"例外清单跳过 | {claim_no} | 已点开报价页，不做后续处理")
+        result.status = "skipped"
+        result.messages.append("例外清单跳过处理")
+        for code in ("STEP 2", "STEP 3", "STEP 4", "STEP 5",
+                     "STEP 6", "STEP 7", "STEP 8", "STEP 9"):
+            rec.mark(code, "skipped", reason="例外清单跳过处理")
+        return "exception_skip"
+
     # ==================== STEP 1.5: 读取报价处理意见并判断 ====================
     async with rec.step("STEP 1.5", STEP_NAMES["STEP 1.5"]):
         await gate.checkpoint("STEP 1.5 读取报价处理意见并判断")
@@ -574,8 +601,8 @@ async def run_claim_flow(env, ctx: dict, result: Optional[BotRunResult] = None,
                     await primary.query_vin(env.market_page, ctx)
                 except Exception as exc:
                     if _is_market_ban(exc):
-                        print("  🛑 STEP 5 触发一车一件反爬熔断 → 跳过比价，全部以定损价提交")
-                        log_audit("STEP 5 反爬熔断 → 降级为定损价")
+                        print(f"  🛑 STEP 5 一车一件不可用 → 跳过比价，全部以定损价提交（{exc}）")
+                        log_audit(f"STEP 5 反爬/未登录 → 降级为定损价 | {exc}")
                         ctx["skip_market_compare"] = True
                     elif await _skill_try("STEP 5", env.market_page, str(exc), ctx):
                         await primary.query_vin(env.market_page, ctx)
@@ -599,8 +626,8 @@ async def run_claim_flow(env, ctx: dict, result: Optional[BotRunResult] = None,
                         await primary.query_parts(env.market_page, ctx, parts=remote_parts)
                     except Exception as exc:
                         if _is_market_ban(exc):
-                            print("  🛑 STEP 6 触发一车一件反爬熔断 → 剩余零件以定损价提交")
-                            log_audit("STEP 6 反爬熔断 → 剩余零件降级为定损价")
+                            print(f"  🛑 STEP 6 一车一件不可用 → 剩余零件以定损价提交（{exc}）")
+                            log_audit(f"STEP 6 反爬/未登录 → 剩余零件降级为定损价 | {exc}")
                         elif await _skill_try("STEP 6", env.market_page, str(exc), ctx):
                             await primary.query_parts(env.market_page, ctx, parts=remote_parts)
                         else:

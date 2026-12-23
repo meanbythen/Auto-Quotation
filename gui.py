@@ -1889,6 +1889,8 @@ class App:
             pass
         tk.Label(head, text=db_text, bg=BG, fg=TEXT_DIM,
                  font=("Consolas", 8)).pack(side="right")
+        self._make_btn(head, "🚫 例外清单", SURFACE_2, BORDER,
+                       self._open_exception_dialog).pack(side="right", padx=(0, 10))
 
         # ---- 统计卡片 ----
         stats = tk.Frame(wrap, bg=BG); stats.pack(fill="x", pady=(10, 0))
@@ -2028,6 +2030,217 @@ class App:
                        self._data_prev).pack(side="right")
 
         self._refresh_data()
+
+    # ============== 例外清单（手工登记，必须人工处理 → 不自动处理）==============
+    def _open_exception_dialog(self):
+        win = getattr(self, "_exc_win", None)
+        try:
+            if win is not None and win.winfo_exists():
+                win.lift()
+                win.focus_force()
+                self._exc_refresh()
+                return
+        except Exception:
+            pass
+
+        win = tk.Toplevel(self.root)
+        win.title("例外清单 · 必须人工处理的报案号")
+        win.configure(bg=BG)
+        try:
+            win.transient(self.root)
+        except Exception:
+            pass
+        self._exc_win = win
+
+        # 初始尺寸按屏幕大小自适应（兼容 125%/150% DPI 缩放）：
+        # 原固定 680x520 在高缩放下会把底部按钮裁掉
+        try:
+            sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+        except Exception:
+            sw, sh = 1920, 1080
+        dlg_w = max(780, min(int(sw * 0.52), 940))
+        dlg_h = max(620, min(int(sh * 0.68), 800))
+        win.minsize(740, 580)
+        win.geometry(f"{dlg_w}x{dlg_h}"
+                     f"+{max((sw - dlg_w) // 2, 0)}+{max((sh - dlg_h) // 3, 0)}")
+
+        head = tk.Frame(win, bg=BG)
+        head.pack(fill="x", padx=16, pady=(14, 4))
+        tk.Label(head, text="🚫 例外清单", bg=BG, fg=TEXT,
+                 font=("Segoe UI Semibold", 14)).pack(side="left")
+        self._exc_hint = tk.StringVar(value="")
+        tk.Label(head, textvariable=self._exc_hint, bg=BG, fg=TEXT_DIM,
+                 font=("Segoe UI", 9)).pack(side="left", padx=10)
+
+        tk.Label(win,
+                 text="清单中的报案号仍会正常扫描、正常点开，点开后跳过后续处理并计入工作记录"
+                      "（备注：例外清单跳过处理），留给人工处理。挂机运行中新增即时生效。",
+                 bg=BG, fg=TEXT_MUTED, font=("Segoe UI", 9),
+                 justify="left", anchor="w",
+                 wraplength=max(dlg_w - 48, 480)).pack(fill="x", padx=16)
+
+        bar = tk.Frame(win, bg=BG)
+        bar.pack(fill="x", padx=16, pady=(10, 6))
+        self._exc_claim_var = tk.StringVar()
+        self._exc_note_var = tk.StringVar()
+        tk.Label(bar, text="报案号", bg=BG, fg=TEXT_MUTED,
+                 font=("Segoe UI", 9)).pack(side="left")
+        e1 = tk.Entry(bar, textvariable=self._exc_claim_var, width=24,
+                      bg=SURFACE, fg=TEXT, insertbackground=TEXT,
+                      relief="flat", bd=0)
+        e1.pack(side="left", padx=(4, 10), ipady=4)
+        tk.Label(bar, text="备注(可选)", bg=BG, fg=TEXT_MUTED,
+                 font=("Segoe UI", 9)).pack(side="left")
+        tk.Entry(bar, textvariable=self._exc_note_var, width=18,
+                 bg=SURFACE, fg=TEXT, insertbackground=TEXT,
+                 relief="flat", bd=0).pack(side="left", padx=(4, 10), ipady=4)
+        self._make_btn(bar, "➕ 添加", ACCENT, SURFACE_2, self._exc_add).pack(side="left")
+        e1.bind("<Return>", lambda _e: self._exc_add())
+        try:
+            e1.focus_set()
+        except Exception:
+            pass
+
+        # 底部按钮先占位（side=bottom），保证窗口再小也不会把按钮挤出可视区
+        foot = tk.Frame(win, bg=BG)
+        foot.pack(side="bottom", fill="x", padx=16, pady=(8, 12))
+        self._make_btn(foot, "🗑 删除选中", SURFACE_2, BORDER,
+                       self._exc_remove).pack(side="left")
+        self._make_btn(foot, "🧹 清空全部", SURFACE_2, BORDER,
+                       self._exc_clear).pack(side="left", padx=8)
+        self._make_btn(foot, "关闭", SURFACE_2, BORDER, win.destroy).pack(side="right")
+
+        box = tk.Frame(win, bg=BG)
+        box.pack(fill="both", expand=True, padx=16)
+        cols = (("claim", "报案号", 200), ("note", "备注", 200),
+                ("added", "添加时间", 160))
+        self._exc_tree = ttk.Treeview(box, columns=[c[0] for c in cols],
+                                      show="headings", style="DM.Treeview",
+                                      selectmode="browse")
+        for key, title, width in cols:
+            self._exc_tree.heading(key, text=title, anchor="w")
+            self._exc_tree.column(key, width=width, minwidth=80, anchor="w",
+                                  stretch=True)
+        ysb = ttk.Scrollbar(box, orient="vertical", command=self._exc_tree.yview)
+        self._exc_tree.configure(yscrollcommand=ysb.set)
+        self._exc_tree.pack(side="left", fill="both", expand=True)
+        ysb.pack(side="right", fill="y")
+
+        self._exc_refresh()
+
+        # 内容实际需要的高度大于初始值时再放大一次，确保一屏展示完整
+        try:
+            win.update_idletasks()
+            need_h = win.winfo_reqheight()
+            if need_h > dlg_h:
+                dlg_h = min(need_h + 10, int(sh * 0.92))
+                win.geometry(f"{dlg_w}x{dlg_h}")
+        except Exception:
+            pass
+
+    def _exc_refresh(self):
+        tree = getattr(self, "_exc_tree", None)
+        if tree is None:
+            return
+        try:
+            tree.delete(*tree.get_children())
+        except Exception:
+            pass
+        rows = []
+        store = None
+        try:
+            store = self._open_price_store()
+            rows = store.list_exception_claims()
+        except Exception:
+            rows = []
+        finally:
+            if store is not None:
+                try:
+                    store.close()
+                except Exception:
+                    pass
+        for claim_no, note, added in rows:
+            tree.insert("", "end", values=(claim_no, note, added))
+        if hasattr(self, "_exc_hint"):
+            self._exc_hint.set(f"共 {len(rows)} 条")
+
+    def _exc_add(self):
+        claim = (self._exc_claim_var.get() or "").strip().upper()
+        note = (self._exc_note_var.get() or "").strip()
+        if not claim:
+            messagebox.showwarning("请输入报案号", "报案号不能为空", parent=self._exc_win)
+            return
+        store = None
+        ok = False
+        try:
+            store = self._open_price_store()
+            ok = store.add_exception_claim(claim, note)
+        except Exception as exc:
+            messagebox.showerror("添加失败", f"{exc}", parent=self._exc_win)
+            return
+        finally:
+            if store is not None:
+                try:
+                    store.close()
+                except Exception:
+                    pass
+        if not ok:
+            messagebox.showerror("添加失败", "写入本地库失败", parent=self._exc_win)
+            return
+        self._exc_claim_var.set("")
+        self._exc_note_var.set("")
+        self._exc_refresh()
+        print(f"  [✓] 例外清单：已添加 {claim}")
+
+    def _exc_remove(self):
+        tree = getattr(self, "_exc_tree", None)
+        if tree is None:
+            return
+        sel = tree.selection()
+        if not sel:
+            messagebox.showinfo("未选择", "请先在列表里选中要删除的报案号",
+                                parent=self._exc_win)
+            return
+        try:
+            claim = str(tree.item(sel[0], "values")[0] or "").strip()
+        except Exception:
+            claim = ""
+        if not claim:
+            return
+        store = None
+        try:
+            store = self._open_price_store()
+            store.remove_exception_claim(claim)
+        except Exception as exc:
+            messagebox.showerror("删除失败", f"{exc}", parent=self._exc_win)
+            return
+        finally:
+            if store is not None:
+                try:
+                    store.close()
+                except Exception:
+                    pass
+        self._exc_refresh()
+        print(f"  [✓] 例外清单：已移除 {claim}")
+
+    def _exc_clear(self):
+        if not messagebox.askyesno("确认清空", "确定清空全部例外清单？",
+                                   parent=self._exc_win):
+            return
+        store = None
+        try:
+            store = self._open_price_store()
+            store.clear_exception_claims()
+        except Exception as exc:
+            messagebox.showerror("清空失败", f"{exc}", parent=self._exc_win)
+            return
+        finally:
+            if store is not None:
+                try:
+                    store.close()
+                except Exception:
+                    pass
+        self._exc_refresh()
 
     def _data_reset(self):
         self.data_vin_var.set("")
